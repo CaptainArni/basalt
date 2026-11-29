@@ -10,6 +10,13 @@ weight_scale, weight_global_scale, its reciprocal the tensor scale).
                           scale as `<name>.scale` (F32 [1])
                         FP8 projections: the E4M3 codes as stored (type 44, F8_E4M3; rows / columns in the GGUF
                           head order), the FP32 per-tensor weight_scale as `<name>.scale` (F32 [1])
+                        FP8 projections with a scale per row (compressed-tensors' `strategy: channel`, weight_scale
+                          BF16 / F32 [rows, 1]; the engine reads one scale per layer matrix), by --fp8-rows:
+                          tensor: F8_E4M3 again, one FP32 scale amax / 448, each value (code x row scale) rounded
+                            once to the nearest code of that grid
+                          q8: Q8_0 from code x row scale (exact in float32), ggml's reference rounding
+                        compressed-tensors' FP8 KV scales (self_attn.k_scale / v_scale): dropped, the engine
+                          chooses its own KV form
                         a BF16 head: rounded once to F8_E4M3 rows, each row's FP32 scale its amax / 448 as
                           `output.scale` (F32 [rows]), the codes to nearest; with --head nvfp4 to NVFP4_PLANES (per
                           16 values the UE4M3 scale of least squared error, tensor scale amax / (6 x 448))
@@ -89,6 +96,9 @@ GLOBAL = {
     "mtp.pre_fc_norm_hidden.weight": ("mtp.pre_fc_norm_hidden.weight", "F32", "norm"),
 }
 QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|input_scale|weight_global_scale|input_global_scale)$")
+KV_SIDE = re.compile(r"\.self_attn\.(k_scale|v_scale)$")    # compressed-tensors' FP8 KV calibration
+FP8_ROWS = ("tensor", "q8")
+E4M3_ABS = np.abs(E4M3[:128].astype(np.float64))             # |value| by code & 0x7F, ascending (0x7F is NaN)
 METHODS = dict(C.METHODS, id="as stored")
 
 
@@ -124,9 +134,12 @@ class Plan:
         """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
         return {}
 
-    def __init__(self, ck: C.Checkpoint, head: str | None = None):
+    def __init__(self, ck: C.Checkpoint, head: str | None = None, fp8_rows: str | None = None):
         tc = ck.text
         self.ck = ck
+        if fp8_rows not in (None,) + FP8_ROWS:
+            raise S.ConvertError(f"--fp8-rows {fp8_rows}: expected one of {', '.join(FP8_ROWS)}")
+        self.fp8_rows_form = fp8_rows
         if tc.get("model_type") != self.TEXT_TYPE:
             raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')}, expected {self.TEXT_TYPE}")
         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
@@ -141,9 +154,16 @@ class Plan:
         self.scales: dict[str, tuple[str, bool]] = {}
         self.amax: dict[str, float] = {}      # FP4Q tensor -> its largest |value|
         self.row_scale: dict[str, np.ndarray] = {}   # F8Q tensor -> its rows' scales (float32)
+        self.fp8_rows: dict[str, str] = {}           # FP8 tensor with a scale per row -> that scale's source
+        self._fp8_rows_scale: dict[str, np.float32] = {}   # its one scale with --fp8-rows tensor, once read
+        self.kv_dropped: list[str] = []
         unknown = []
         for k in self.keys(ck):
             if k.startswith("model.visual.") or QUANT_SIDE.search(k):
+                continue
+            if KV_SIDE.search(k):
+                ck.need(k, ck.t[k][2], (1,))     # a scalar per layer, whatever its float type
+                self.kv_dropped.append(k)
                 continue
             key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
@@ -163,8 +183,22 @@ class Plan:
             packed = dt == "U8"
             if mm and form == "FP4":
                 form = "Q8"           # the drafter's MLP is BF16 in the checkpoint
-            if form == "Q8" and dt == "F8_E4M3":
-                form = "F8"           # FP8 projections keep their codes and scale
+            if form in ("Q8", "FP4") and dt == "F8_E4M3":
+                form = "F8"           # FP8 projections keep their codes and scale (an FP8 MLP too: the dense
+                                      # kernels read F8_E4M3 for any projection)
+            row_scaled = False
+            if dt == "F8_E4M3":
+                sname = k[:-len(".weight")] + ".weight_scale"
+                st = ck.t.get(sname)
+                if st is not None and st[2] in ("BF16", "F32") and st[3] == [shape[0], 1]:
+                    if fp8_rows is None:
+                        raise S.ConvertError(
+                            f"{k} is FP8 with a scale per row ({sname} {st[2]} {st[3]}), and the engine reads one "
+                            "scale per matrix: --fp8-rows tensor rounds each to one scale, --fp8-rows q8 to Q8_0")
+                    row_scaled = True
+                    self.fp8_rows[gname] = sname
+                    if fp8_rows == "q8":
+                        form = "Q8"
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
             if gname == "output.weight" and form == "FP4" and dt == "BF16":
@@ -186,7 +220,7 @@ class Plan:
                 ne = list(reversed(shape))
             if form == "Q8" and (len(ne) != 2 or ne[0] % 32):
                 raise S.ConvertError(f"{k}: rows of {ne[0]} values cannot be Q8_0")
-            if form == "Q8" and dt != "BF16":
+            if form == "Q8" and dt != "BF16" and not row_scaled:
                 raise S.ConvertError(f"{k} is {dt}; projections are read from FP8 or BF16")
             if form == "BF16" and packed and len(shape) != 2:
                 raise S.ConvertError(f"{k}: NVFP4 codes of shape {shape}")
@@ -211,7 +245,7 @@ class Plan:
                 if cols % 256:
                     raise S.ConvertError(f"{k}: F8_E4M3 rows of {cols} values (the kernels read multiples of 256)")
                 self.row_scale[gname] = f8q_row_scales(_bf16_row_amax(ck.t[k][0], ck.t[k][1], shape))
-            if dt == "F8_E4M3":
+            if dt == "F8_E4M3" and not row_scaled:
                 ck.need(k[:-len(".weight")] + ".weight_scale", "F32", ())
                 self.scales[gname] = (k[:-len(".weight")] + ".weight_scale", False)
         if unknown:
@@ -270,7 +304,33 @@ class Plan:
             raise S.ConvertError(f"{name}: a value that is not BF16")
         return (u >> 16).astype("<u2").tobytes()
 
+    def fp8_row_scales(self, name) -> np.ndarray:
+        """An FP8 tensor's per-row scales (float64, checkpoint row order), checked finite and non-negative."""
+        src = self.fp8_rows[name]
+        rs = self.ck.values(src).astype(np.float64).reshape(-1)
+        if not np.isfinite(rs).all() or (rs < 0).any():
+            raise S.ConvertError(f"{src} holds a scale that is not finite and non-negative")
+        return rs
+
+    def fp8_rows_scale(self, name) -> np.float32:
+        """With --fp8-rows tensor: the matrix's one scale, amax / 448 (1 for an all-zero matrix). The amax is each row's
+        largest |code| (E4M3's magnitude rises with code & 0x7F) times its scale, read from the codes once."""
+        if name not in self._fp8_rows_scale:
+            t = self.tensors[name]
+            p, off, _, shape, _ = self.ck.t[t.src]
+            rows, cols = shape
+            mm = np.memmap(p, dtype=np.uint8, mode="r", offset=off, shape=(rows, cols))
+            step = max(1, ROWS_PER_JOB // cols)
+            top = np.concatenate([(np.ascontiguousarray(mm[r:r + step]) & 0x7F).max(-1) for r in range(0, rows, step)])
+            if (top == 0x7F).any():
+                raise S.ConvertError(f"{t.src}: an E4M3 NaN code")
+            amax = float((E4M3_ABS[top] * self.fp8_row_scales(name)).max())
+            self._fp8_rows_scale[name] = np.float32(amax / 448) if amax > 0 else np.float32(1)
+        return self._fp8_rows_scale[name]
+
     def scale_value(self, name) -> np.ndarray:
+        if name in self.fp8_rows:
+            return np.array([self.fp8_rows_scale(name)], "<f4")
         if self.tensors[name].form == "FP4Q":
             return np.array([fp4q_global(self.amax[name])], "<f4")
         if self.tensors[name].form == "F8Q":
@@ -328,6 +388,17 @@ class Plan:
             step = max(1, ROWS_PER_JOB // ne0)
             for r in range(0, ne1, step):
                 yield ("f8q", str(p), off, ne0, r, self.row_scale[name][r:r + step])
+            return
+        if name in self.fp8_rows:   # code x row scale, as Q8_0 or rounded again to one scale; the row scales move with
+            # their rows into the GGUF head order (a column reorder leaves them where they are)
+            rs = self.fp8_row_scales(name)
+            if kind == "rows":
+                rs = rs[S.gdn_index(ne1, first, self.V_HEADS)]
+            target = float(self.fp8_rows_scale(name)) if t.form == "F8" else None
+            step = max(1, ROWS_PER_JOB // ne0)
+            for r in range(0, ne1, step):
+                n = min(step, ne1 - r)
+                yield ("f8r", str(p), off, ne0, ne1, r, n, kind, first, self.V_HEADS, rs[r:r + n], target)
             return
         scale = float(self.ck.values(t.src[:-len(".weight")] + ".weight_scale")) if dt == "F8_E4M3" else None
         step = max(1, ROWS_PER_JOB // ne0)
@@ -461,6 +532,22 @@ def _job(args):
         if not np.isfinite(x).all():
             return "a non-finite value"
         return e4m3_round(x.astype(np.float64) / sc.astype(np.float64)[:, None]).tobytes()
+    if args[0] == "f8r":   # FP8 rows with their own scales: Q8_0 (target None) or E4M3 against one scale
+        _, path, off, ne0, ne1, row0, rows, kind, first, vh, rs, target = args
+        mm = np.memmap(path, dtype=np.uint8, mode="r", offset=off, shape=(ne1, ne0))
+        if kind == "rows":
+            u = mm[S.gdn_index(ne1, first, vh)[row0:row0 + rows]]
+        elif kind == "cols":
+            u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0, vh)]
+        else:
+            u = mm[row0:row0 + rows]
+        u = np.ascontiguousarray(u)
+        if ((u & 0x7F) == 0x7F).any():
+            return "an E4M3 NaN code"
+        x = E4M3[u].astype(np.float64) * rs[:, None]     # 4 x 8 significant bits: exact, in float32 as well
+        if target is None:
+            return S.q8_0(x.astype(np.float32).reshape(-1))
+        return e4m3_round(x / np.float64(np.float32(target))).tobytes()
     if args[0] == "fp4q":   # BF16 rows rounded to NVFP4: (codes, scales)
         _, path, off, ne0, row0, rows, gs = args
         mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * ne0 * 2, shape=(rows, ne0))
@@ -764,7 +851,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         die(f"{out} exists (use --force to overwrite)")
     try:
         ck = C.Checkpoint(a.checkpoint)
-        plan = plan_cls(ck, getattr(a, "head", None))
+        plan = plan_cls(ck, getattr(a, "head", None), getattr(a, "fp8_rows", None))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
         name = a.name or base.split("/")[-1] + " NVFP4"
@@ -851,6 +938,16 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                        if plan.row_scale else {}),
                     "fp8": "weight (E4M3 codes) kept as stored, rows / columns in the GGUF head order; weight_scale as "
                            "<name>.scale; input_scale unused (activations get a scale per row at run time)",
+                    **({"fp8_rows": f"{len(plan.fp8_rows)} FP8 projections with a scale per row (weight_scale "
+                                    "[rows, 1]): " + (
+                                        "F8_E4M3 against one FP32 scale amax / 448 as <name>.scale, each value "
+                                        "(code x row scale) rounded once to the nearest code (ties to even)"
+                                        if plan.fp8_rows_form == "tensor" else
+                                        "Q8_0 from code x row scale (exact), ggml's reference rounding")}
+                       if plan.fp8_rows else {}),
+                    **({"fp8_kv_scales": f"{len(plan.kv_dropped)} self_attn.k_scale / v_scale dropped (the "
+                                         "checkpoint's FP8 KV calibration; the engine chooses its own KV form)"}
+                       if plan.kv_dropped else {}),
                     "bf16_projections": "Q8_0 (ggml reference rounding)",
                     "transforms": {k: METHODS[k] for k in used}},
             }

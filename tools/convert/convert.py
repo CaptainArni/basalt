@@ -12,7 +12,7 @@
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
         [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--fp8-rows tensor|q8] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
@@ -72,6 +72,9 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
                      with a gemma4 checkpoint, Google's assistant drafter (google/gemma-4-*-it-assistant) as assistant.*
   --head fp8|nvfp4   a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default) or rounded once
                      to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
+  --fp8-rows tensor|q8  FP8 projections with a scale per row (compressed-tensors' strategy: channel, as llm-compressor
+                     writes them) as F8_E4M3 against one scale per matrix (amax / 448, each value rounded once) or as
+                     Q8_0; such a checkpoint is refused without it, since the engine reads one scale per layer matrix
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
 
@@ -932,6 +935,9 @@ def main():
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
+    ap.add_argument("--fp8-rows", choices=("tensor", "q8"),
+                    help="with a qwen35 --checkpoint whose FP8 projections carry a scale per row (compressed-tensors' "
+                         "strategy: channel): round each to one scale per matrix, or to Q8_0; refused without it")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
@@ -986,7 +992,7 @@ def main():
     if a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
                 or a.dry_run:
-            ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
+            ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, --fp8-rows, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force")
         if a.drafter and not Path(a.drafter).is_dir():
             ap.error(f"missing input: {a.drafter}")
@@ -999,22 +1005,22 @@ def main():
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
-            if a.head:
-                ap.error("--head goes with a qwen35 checkpoint")
+            if a.head or a.fp8_rows:
+                ap.error("--head and --fp8-rows go with a qwen35 checkpoint")
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
-            if a.drafter or a.head:
-                ap.error("--drafter and --head go with a qwen35 checkpoint; Inkling 2 uses --dflash2 or its built-in drafter")
+            if a.drafter or a.head or a.fp8_rows:
+                ap.error("--drafter, --head and --fp8-rows go with a qwen35 checkpoint; Inkling 2 uses --dflash2 or its built-in drafter")
             import checkpoint_inkling2 as I
             I.build(a, Job, fingerprint, die)
             return
         if a.dflash2:
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
-            if a.drafter or a.head:
-                ap.error("--drafter and --head go with a qwen35 checkpoint")
+            if a.drafter or a.head or a.fp8_rows:
+                ap.error("--drafter, --head and --fp8-rows go with a qwen35 checkpoint")
             import checkpoint_ernie55 as E
             E.build(a, Job, fingerprint, die)
             return

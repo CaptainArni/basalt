@@ -68,8 +68,10 @@ def q8_values(blob: bytes, rows: int, cols: int):
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
 
-    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False):
+    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, per_row: bool = False):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
+        self.rows = per_row                     # llm-compressor's mixed precision: FP8 with a BF16 scale per row, layer
+                                                # 1's MLP FP8 too, and the attention's FP8 KV scales
         self.rng = np.random.default_rng(7)
         self.v: dict[str, np.ndarray] = {}      # BF16 / F32 tensors as float32
         self.fp8: dict[str, tuple] = {}         # name -> (codes, scale)
@@ -110,7 +112,13 @@ class Fixture:
         self.bf(L1 + "self_attn.q_norm.weight", (HD,))
         self.bf(L1 + "self_attn.k_norm.weight", (HD,))
         for n, rows, cols in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF)):
-            self.fp4w(L1 + f"mlp.{n}.weight", rows, cols)
+            if self.rows:
+                self.f8(L1 + f"mlp.{n}.weight", (rows, cols))
+            else:
+                self.fp4w(L1 + f"mlp.{n}.weight", rows, cols)
+        if self.rows:
+            for n in ("k_scale", "v_scale"):
+                self.tens[L1 + f"self_attn.{n}"] = ("BF16", (1,), np.array([0x3F80], "<u2").tobytes())
         # the drafter, all BF16
         self.bf("mtp.fc.weight", (H, 2 * H))
         for n in ("norm", "pre_fc_norm_embedding", "pre_fc_norm_hidden"):
@@ -190,10 +198,16 @@ class Fixture:
 
     def f8(self, name, shape):
         codes = self.rng.integers(0, 127, size=shape, dtype=np.uint8) | (self.rng.integers(0, 2, size=shape, dtype=np.uint8) << 7)
-        scale = np.float32(0.0123 + 0.001 * len(self.fp8))
-        self.fp8[name] = (codes, scale)
         base = name[:-len(".weight")]
         self.tens[name] = ("F8_E4M3", shape, codes.tobytes())
+        if self.rows:   # BF16 row scales spread over 2^-12 .. 2^-4, so rounding to one scale has subnormals to reach
+            e = self.rng.uniform(-12, -4, size=(shape[0], 1))
+            scale = (np.exp2(e).astype(np.float32).view(np.uint32) & 0xFFFF0000).view(np.float32)
+            self.fp8[name] = (codes, scale)
+            self.tens[base + ".weight_scale"] = ("BF16", (shape[0], 1), (scale.view(np.uint32) >> 16).astype("<u2").tobytes())
+            return
+        scale = np.float32(0.0123 + 0.001 * len(self.fp8))
+        self.fp8[name] = (codes, scale)
         self.tens[base + ".weight_scale"] = ("F32", (), scale.tobytes())
         self.tens[base + ".input_scale"] = ("F32", (), np.float32(1).tobytes())
 
@@ -649,6 +663,98 @@ class Qwen35Fp8HeadTest(unittest.TestCase):
     def test_e4m3_rounding(self):
         x = np.array([0.0, -0.0, 1.0625, 1.1875, -1.0625, 448.0, 500.0, -1000.0, 2.0 ** -10, 3 * 2.0 ** -10])
         np.testing.assert_array_equal(E4M3[Q.e4m3_round(x)], [0, 0, 1.0, 1.25, -1.0, 448, 448, -448, 0, 2.0 ** -8])
+
+
+def nearest_e4m3_error(ref: np.ndarray) -> np.ndarray:
+    """The distance from each value to its nearest finite E4M3 value."""
+    cand = np.sort(np.unique(E4M3[np.isfinite(E4M3)]).astype(np.float64))
+    i = np.clip(np.searchsorted(cand, ref), 1, len(cand) - 1)
+    return np.minimum(np.abs(cand[i] - ref), np.abs(cand[i - 1] - ref))
+
+
+class Qwen35Fp8RowsTest(unittest.TestCase):
+    """llm-compressor's mixed precision (FP8 with a BF16 scale per row, an FP8 MLP, FP8 KV scales), converted with
+    --fp8-rows tensor and with --fp8-rows q8."""
+
+    L0, L1 = "model.language_model.layers.0.", "model.language_model.layers.1."
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = Path(cls.tmp.name)
+        (t / "ck").mkdir()
+        cls.fx = Fixture(t / "ck", per_row=True)
+        cls.p = {}
+        for form in ("tensor", "q8"):
+            out = t / f"{form}.basalt"
+            r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out", str(out),
+                                "--fp8-rows", form, "--workers", "2"], capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError(r.stdout + r.stderr)
+            (t / form).mkdir()
+            cls.p[form] = Pack(out, t / form)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def cases(self):
+        """(GGUF name, checkpoint values in the GGUF order): a row reorder, a column reorder, attention, the FP8 MLP."""
+        L0, L1 = self.L0, self.L1
+
+        def v(src):
+            codes, scale = self.fx.fp8[src]
+            return E4M3[codes] * scale.astype(np.float64)
+
+        return [("blk.0.attn_qkv.weight", v(L0 + "linear_attn.in_proj_qkv.weight")[S.gdn_index(QKV, S.GDN_QK_ROWS)]),
+                ("blk.0.attn_gate.weight", v(L0 + "linear_attn.in_proj_z.weight")[S.gdn_index(VALUE, 0)]),
+                ("blk.0.ssm_out.weight", v(L0 + "linear_attn.out_proj.weight")[:, S.gdn_index(VALUE, 0)]),
+                ("blk.1.attn_q.weight", v(L1 + "self_attn.q_proj.weight")),
+                ("blk.1.attn_output.weight", v(L1 + "self_attn.o_proj.weight")),
+                ("blk.1.ffn_down.weight", v(L1 + "mlp.down_proj.weight")),
+                ("blk.1.ffn_gate.weight", v(L1 + "mlp.gate_proj.weight"))]
+
+    def test_one_scale_per_matrix(self):
+        p = self.p["tensor"]
+        for name, x in self.cases():
+            rows, cols = x.shape
+            T = p.meta["tensors"][name]
+            self.assertEqual((T["type"], T["shape"]), ("F8_E4M3", [cols, rows]), name)
+            s = p.f32(name[:-len(".weight")] + ".scale")
+            self.assertEqual(s.tolist(), [float(np.float32(np.abs(x).max() / 448))], name)
+            codes = np.frombuffer(p.raw(name), np.uint8).reshape(rows, cols)
+            self.assertFalse(((codes & 0x7F) == 0x7F).any(), name)
+            ref = x / np.float64(s[0])
+            # to nearest: no E4M3 value is closer than the one written, and the amax lands on 448 (or its neighbour,
+            # from the scale's own rounding to FP32)
+            np.testing.assert_array_equal(np.abs(E4M3[codes] - ref), nearest_e4m3_error(ref), name)
+            self.assertGreaterEqual(np.abs(E4M3[codes]).max(), 416.0, name)
+        self.assertIn("fp8_rows", p.meta["checkpoint"])
+
+    def test_q8_0(self):
+        p = self.p["q8"]
+        for name, x in self.cases():
+            rows, cols = x.shape
+            T = p.meta["tensors"][name]
+            self.assertEqual((T["type"], T["shape"]), ("Q8_0", [cols, rows]), name)
+            self.assertNotIn(name[:-len(".weight")] + ".scale", p.meta["tensors"], name)
+            got, d = q8_values(p.raw(name), rows, cols)
+            want = S.q8_0(x.astype(np.float32).reshape(-1))     # ggml's reference rounding of the exact values
+            self.assertEqual(p.raw(name), want, name)
+            self.assertTrue((np.abs(got - x) <= d + 1e-12).all(), name)   # d is fp16: a little past half a step
+
+    def test_kv_scales_dropped_and_rest_unchanged(self):
+        for p in self.p.values():
+            self.assertFalse([n for n in p.meta["tensors"] if "k_scale" in n or "v_scale" in n])
+            self.assertIn("2 self_attn.k_scale / v_scale dropped", p.meta["checkpoint"]["fp8_kv_scales"])
+            self.assertEqual(p.meta["tensors"]["blk.0.ffn_gate.weight"]["type"], "NVFP4_PLANES")   # layer 0's MLP
+            self.assertEqual(p.meta["tensors"]["mtp.attn_q.weight"]["type"], "Q8_0")
+
+    def test_refused_without_the_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Fixture(Path(tmp), per_row=True)
+            with self.assertRaisesRegex(S.ConvertError, "in_proj_qkv.weight is FP8 with a scale per row.*--fp8-rows"):
+                Q.Plan(C.Checkpoint(Path(tmp)))
 
 
 class Qwen35RefusalTest(unittest.TestCase):

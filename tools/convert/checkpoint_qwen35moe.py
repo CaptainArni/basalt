@@ -80,7 +80,7 @@ class MoePlan(Q.Plan):
         mtp = [k for k in ck.t if k.startswith("mtp.")]
         return [k for k in ck.order + mtp if not k.rpartition(".mlp.")[2].startswith("experts")]
 
-    def __init__(self, ck, head=None):
+    def __init__(self, ck, head=None, fp8_rows=None):
         tc = ck.text
         self.experts = {}      # layer id (block_count for the next-token block) -> (gate_up_proj, down_proj) tensor names
         self.n_expert, self.ff, self.hidden = int(tc["num_experts"]), int(tc["moe_intermediate_size"]), int(tc["hidden_size"])
@@ -93,7 +93,7 @@ class MoePlan(Q.Plan):
             ck.need(names[0], "BF16", (self.n_expert, 2 * self.ff, self.hidden))
             ck.need(names[1], "BF16", (self.n_expert, self.hidden, self.ff))
             self.experts[layer] = names
-        super().__init__(ck, head)
+        super().__init__(ck, head, fp8_rows)
         if self.ff % 64 or self.hidden % 64:
             raise S.ConvertError("NVFP4 expert rows must be whole 64-value blocks")
         mats = (self.ff, self.hidden), (self.ff, self.hidden), (self.hidden, self.ff)
