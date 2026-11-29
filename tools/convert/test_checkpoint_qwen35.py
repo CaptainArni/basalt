@@ -85,6 +85,8 @@ class Fixture:
         self.bf(P + "norm.weight", (H,))
         if ct:
             self.head(VOCAB, H)
+        elif per_row:
+            self.f8("lm_head.weight", (VOCAB, H))   # llm-compressor's FP8 head, a scale per row
         else:
             self.fp4w("lm_head.weight", VOCAB, H)
         self.bf(L0 + "input_layernorm.weight", (H,))
@@ -742,6 +744,17 @@ class Qwen35Fp8RowsTest(unittest.TestCase):
             want = S.q8_0(x.astype(np.float32).reshape(-1))     # ggml's reference rounding of the exact values
             self.assertEqual(p.raw(name), want, name)
             self.assertTrue((np.abs(got - x) <= d + 1e-12).all(), name)   # d is fp16: a little past half a step
+
+    def test_fp8_head_kept_with_its_row_scales(self):
+        codes, scale = self.fx.fp8["lm_head.weight"]
+        for p in self.p.values():   # whichever --fp8-rows form: the head is not a layer projection
+            T = p.meta["tensors"]["output.weight"]
+            self.assertEqual((T["type"], T["shape"]), ("F8_E4M3", [H, VOCAB]))
+            self.assertEqual(p.raw("output.weight"), codes.tobytes())
+            self.assertEqual(p.meta["tensors"]["output.scale"]["shape"], [VOCAB])
+            np.testing.assert_array_equal(p.f32("output.scale"), scale.reshape(-1))
+            self.assertIn("fp8_row_head", p.meta["checkpoint"])
+            self.assertNotIn("bf16_to_fp8", p.meta["checkpoint"])
 
     def test_kv_scales_dropped_and_rest_unchanged(self):
         for p in self.p.values():
